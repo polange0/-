@@ -1,61 +1,129 @@
-name: 监控全能的野人发帖
+import json
+import os
+from datetime import datetime
+from pathlib import Path
 
-on:
-  schedule:
-    - cron: '2,12,22,32,42,52 * * * *'
-  workflow_dispatch:
+import requests
 
-concurrency:
-  group: monitor-yeren
-  cancel-in-progress: false
+# ================= 配置区域 =================
+USER_CODE = "yyktkkw6cx88m6b2056ca"          # 全能的野人
+API_URL = "https://c.10jqka.com.cn/user_center/open/api/content/v2/get_by_uid"
+WECOM_WEBHOOK = os.getenv("WECOM_WEBHOOK", "")  # 企业微信机器人地址
+SEEN_FILE = Path("seen_posts.json")
+# ===========================================
 
-jobs:
-  check:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0 # 获取完整历史，有助于解决冲突
+HEADERS = {
+    "Content-Type": "application/json",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Referer": "https://c.10jqka.com.cn/",
+}
 
-      - name: 设置 Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
 
-      - name: 安装依赖
-        run: pip install requests
+def load_seen() -> set:
+    if SEEN_FILE.exists():
+        try:
+            return set(json.loads(SEEN_FILE.read_text(encoding="utf-8")))
+        except Exception:
+            return set()
+    return set()
 
-      - name: 运行监控
-        env:
-          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
-        run: python monitor.py
 
-      - name: 提交已推送记录
-        # 去掉了 continue-on-error，如果 push 失败这里会红，方便你察觉
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+def save_seen(seen: set):
+    # 只保留最近 500 条，防止文件无限增大
+    data = list(seen)[-500:]
+    SEEN_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
-          # 如果文件没有变化，直接结束
-          if git diff --quiet seen_posts.json; then
-            echo "没有变更，跳过提交"
-            exit 0
-          fi
 
-          git add seen_posts.json
-          git commit -m "update seen posts [skip ci]"
-          
-          # 核心修改：最多重试 3 次推送
-          for i in {1..3}; do
-            # 强行以远端为主，把远端的更新同步到本地 (解决被网页修改导致的冲突)
-            git fetch origin main
-            git rebase origin/main || (git rebase --abort && git reset --hard origin/main && exit 1)
-            
-            if git push origin main; then
-              echo "✅ 成功推送到 GitHub"
-              break
-            else
-              echo "⚠️ 推送失败，等待 3 秒后重试..."
-              sleep 3
-            fi
-          done
+def fetch_latest_posts(limit: int = 10) -> list:
+    payload = {"user_code": USER_CODE}
+    try:
+        resp = requests.post(API_URL, headers=HEADERS, json=payload, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("status_code") != 0:
+            print("接口返回异常:", data.get("status_msg"))
+            return []
+        return data.get("data", {}).get("contents", [])[:limit]
+    except Exception as e:
+        print("请求失败:", e)
+        return []
+
+
+def format_time(ms_timestamp: int) -> str:
+    try:
+        return datetime.fromtimestamp(ms_timestamp / 1000).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return str(ms_timestamp)
+
+
+def send_wecom(content: str):
+    if not WECOM_WEBHOOK:
+        print("未配置企业微信 Webhook，仅打印：")
+        print(content)
+        print("-" * 50)
+        return
+
+    data = {
+        "msgtype": "markdown",
+        "markdown": {"content": content}
+    }
+    try:
+        r = requests.post(WECOM_WEBHOOK, json=data, timeout=10)
+        print("企业微信推送结果:", r.status_code, r.text[:120])
+    except Exception as e:
+        print("推送失败:", e)
+
+
+def main():
+    seen = load_seen()
+    posts = fetch_latest_posts(limit=10)
+
+    if not posts:
+        print("没有获取到动态")
+        return
+
+    new_count = 0
+    for post in posts:
+        info = post.get("info", {})
+        post_id = str(info.get("id", ""))
+        
+        # 过滤条件
+        if not post_id or post_id in seen:
+            continue
+        if info.get("top") is True:          # 过滤置顶帖
+            continue
+
+        # 提取信息
+        content = post.get("abstract", {}).get("content", "").strip()
+        ctime = format_time(info.get("ctime", 0))
+        like = post.get("stat", {}).get("like_num", 0)
+        comment = post.get("stat", {}).get("comment_num", 0)
+        forward = post.get("stat", {}).get("forward_num", 0)
+        jump_url = info.get("pc_jump_url") or info.get("jump_url") or ""
+
+        # 更丰富的 Markdown 格式
+        md = f"""### 📢 全能的野人 新发帖
+
+**时间**：{ctime}
+
+{content}
+
+---
+👍 **{like}**  |  💬 **{comment}**  |  🔄 **{forward}**
+
+🔗 [点击查看原文]({jump_url})
+"""
+        send_wecom(md)
+        seen.add(post_id)
+        new_count += 1
+        print(f"发现新帖子并推送: {post_id}")
+
+    if new_count:
+        save_seen(seen)
+        print(f"本次共推送 {new_count} 条新动态")
+    else:
+        print("没有新动态")
+
+
+if __name__ == "__main__":
+    main()
