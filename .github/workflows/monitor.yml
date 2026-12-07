@@ -31,12 +31,11 @@ jobs:
         run: python monitor.py
 
       - name: 提交已推送记录
-        # 去掉了 continue-on-error，如果 push 失败这里会红，方便你察觉
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          # 如果文件没有变化，直接结束
+          # 检查文件是否有变化
           if git diff --quiet seen_posts.json; then
             echo "没有变更，跳过提交"
             exit 0
@@ -44,15 +43,17 @@ jobs:
 
           git add seen_posts.json
           git commit -m "update seen posts [skip ci]"
-          
-          # 核心修改：最多重试 3 次推送
+
+          # 核心：在 push 之前，强制拉取最新远程代码，并重试推送
           for i in {1..3}; do
-            # 强行以远端为主，把远端的更新同步到本地 (解决被网页修改导致的冲突)
+            # fetch 最新的 main 分支
             git fetch origin main
+            # 把本地 commit 变基到最新的 origin/main 上（处理冲突）
             git rebase origin/main || (git rebase --abort && git reset --hard origin/main && exit 1)
             
+            # 尝试推送
             if git push origin main; then
-              echo "✅ 成功推送到 GitHub"
+              echo "✅ 成功推送更新后的记录"
               break
             else
               echo "⚠️ 推送失败，等待 3 秒后重试..."
