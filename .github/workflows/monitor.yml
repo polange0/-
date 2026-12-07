@@ -30,11 +30,16 @@ jobs:
         run: python monitor.py
 
       - name: 提交已推送记录
+        continue-on-error: true
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          if git diff --quiet seen_posts.json; then
+          # 先拉取最新代码，避免冲突
+          git pull --rebase origin main || true
+
+          # 检查文件是否有变化
+          if git diff --quiet seen_posts.json && git diff --cached --quiet seen_posts.json; then
             echo "没有变更，跳过提交"
             exit 0
           fi
@@ -42,5 +47,5 @@ jobs:
           git add seen_posts.json
           git commit -m "update seen posts" || exit 0
 
-          git pull --rebase origin main || true
-          git push origin main || echo "推送失败，但不影响推送功能"
+          # 再次尝试推送
+          git push origin main || echo "推送失败，但不影响消息推送功能"
